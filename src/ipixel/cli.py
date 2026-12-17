@@ -19,6 +19,7 @@ from ipixel.display.device import (
     disconnect_device,
     display_count,
     display_drawing,
+    sync_panel,
 )
 from ipixel.display.drawing import load_drawing, write_drawing_preview
 from ipixel.display.render import write_preview
@@ -386,11 +387,31 @@ def main(
     min_interval = 15 if source == "studio" else 5 if source == "live" else 10
     # Daemon mode retries the BLE connection forever; one-shot runs give up after 3 tries.
     attempts = 3 if once else None
+    draw = functools.partial(
+        display_count,
+        panel,
+        channel_name,
+        color=color,
+        font=font,
+        save_slot=save_slot,
+        animate=not static,
+    )
+    sync = functools.partial(
+        sync_panel,
+        panel,
+        draw=draw,
+        wipe_slot=wipe_slot,
+        brightness=brightness,
+        attempts=attempts,
+    )
 
     try:
         connect_device(panel, wipe_slot=wipe_slot, brightness=brightness, attempts=attempts)
 
         while True:
+            if last_count is not None:
+                # Before the request: a restarted panel gets its count back even if YouTube is down.
+                sync(format_panel_count(last_count), changed=False)
             try:
                 count = fetch_count(
                     source,
@@ -415,23 +436,8 @@ def main(
                     log.info(f"unchanged ({count})")
                 else:
                     log.info(f"{channel_name} {format_count(count)}")
-                    try:
-                        display_count(
-                            panel,
-                            channel_name,
-                            format_panel_count(count),
-                            color=color,
-                            font=font,
-                            save_slot=save_slot,
-                            animate=not static,
-                        )
-                        last_count = count
-                    except BLE_ERRORS as exc:
-                        # last_count is left unchanged, so the next loop sends the count again.
-                        log.warning(f"Bluetooth lost ({type(exc).__name__}: {exc}), reconnecting...")
-                        disconnect_device(panel)
-                        connect_device(panel, wipe_slot=wipe_slot, brightness=brightness, attempts=attempts)
-                        continue
+                    sync(format_panel_count(count), changed=True)
+                    last_count = count
 
             if once:
                 break

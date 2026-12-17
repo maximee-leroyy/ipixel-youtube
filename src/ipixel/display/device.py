@@ -10,6 +10,10 @@ How a connection works, and why:
    Bluetooth adapter, and BlueZ fails when two LE connections start at once.
 3. Connect, retrying with exponential backoff on any BLE error.
 
+A panel that restarts loses its image and its BLE link. `sync_panel` checks the
+link on every live-loop tick, so the image is sent again even if the count is
+the same.
+
 pypixelcolor's sync `Client` starts one thread per instance and offers no
 public way to stop it, so retries would leak threads. `Panel` instead runs
 pypixelcolor's public `AsyncClient` on one event loop for the process.
@@ -26,7 +30,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Coroutine, Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from typing import Any
 
 import pypixelcolor
@@ -69,6 +73,14 @@ class Panel:
     @property
     def info(self) -> DeviceInfo:
         return self.client.get_device_info()
+
+    def check_link(self) -> None:
+        """Raise RuntimeError if the BLE link is down. Local state only: nothing is sent to the panel.
+
+        pypixelcolor marks the session as closed when bleak reports a disconnect,
+        and get_device_info() then raises.
+        """
+        self.client.get_device_info()
 
     def connect(self) -> None:
         # A fresh AsyncClient per attempt: a failed attempt leaves no half-open state behind.
@@ -196,6 +208,40 @@ def disconnect_device(panel: Panel) -> None:
         panel.disconnect()
     except BLE_ERRORS as exc:
         log.warning("Bluetooth disconnect %s: %s: %s", panel.address, type(exc).__name__, exc)
+
+
+def sync_panel(
+    panel: Panel,
+    count_text: str,
+    draw: Callable[[str], None],
+    *,
+    changed: bool,
+    wipe_slot: int,
+    brightness: int,
+    attempts: int | None,
+) -> None:
+    """Return once the panel shows `count_text`.
+
+    Draws if the count `changed`, or if the link was lost: the panel may have
+    restarted, which clears its image. `attempts=None` retries forever (daemon mode).
+    """
+    failures = 0
+    while True:
+        try:
+            panel.check_link()
+            if changed:
+                draw(count_text)
+            return
+        except BLE_ERRORS as exc:
+            failures += 1
+            if attempts is not None and failures >= attempts:
+                raise
+            log.warning(f"Bluetooth lost ({type(exc).__name__}: {exc}), reconnecting and sending {count_text} again...")
+            disconnect_device(panel)
+            if failures > 1:  # connecting works but drawing keeps failing: do not hammer the panel
+                time.sleep(retry_delay(failures - 1))
+            connect_device(panel, wipe_slot=wipe_slot, brightness=brightness, attempts=attempts)
+            changed = True
 
 
 def display_count(
